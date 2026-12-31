@@ -1388,7 +1388,7 @@ func TestDeactivationQueriesURRsAtTheirUPF(t *testing.T) {
 }
 
 // The completion of an N2 handover moves the downlink of each flow on the master bearer to the target's tunnel at the
-// access UPF of the flow (TS 23.502 V17.15.0 §4.9.1.3.3), and removes the forwarding tunnel where it was created.
+// access UPF of the flow (TS 23.502 V17.15.0 §4.9.1.3.3). The forwarding tunnel is removed later, where it was created.
 func TestHandoverCompletionUpdatesEachAccessUPF(t *testing.T) {
 	for _, split := range []bool{false, true} {
 		t.Run(fmt.Sprintf("split %v", split), func(t *testing.T) {
@@ -1428,15 +1428,18 @@ func TestHandoverCompletionUpdatesEachAccessUPF(t *testing.T) {
 			}
 			require.Equal(t, want, got)
 			for _, request := range upf.requests {
-				if request.upf != forwarding.GetNodeIP() {
-					require.Empty(t, request.removePDR)
-					continue
-				}
-				require.Len(t, request.removePDR, 1)
-				id, err := request.removePDR[0].PDRID()
-				require.NoError(t, err)
-				require.Equal(t, forwardingPDR, id)
+				require.Empty(t, request.removePDR)
 			}
+
+			upf.requests = nil
+			e.sm.StopIndirectForwardingTimer()
+			e.p.removeIndirectForwarding(e.sm)
+			require.Len(t, upf.requests, 1)
+			require.Equal(t, forwarding.GetNodeIP(), upf.requests[0].upf)
+			require.Len(t, upf.requests[0].removePDR, 1)
+			id, err := upf.requests[0].removePDR[0].PDRID()
+			require.NoError(t, err)
+			require.Equal(t, forwardingPDR, id)
 		})
 	}
 }

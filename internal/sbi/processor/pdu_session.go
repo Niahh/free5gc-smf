@@ -453,6 +453,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	var sendPFCPModification bool
 	var createdIndirectForwarding bool
 	var removeIndirectForwardingAfterSuccess bool
+	var startForwardingTimerAfterSuccess bool
 	var handoverCommandAfterPFCP bool
 	// Set at a UPF that chooses the split tunnel's F-TEID, which the Modify
 	// Confirm Transfer of the split carries: it is built after its answer.
@@ -1134,16 +1135,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			pfcpStateForNode(pathRules, ANUPF).addPDRs(ANUPF.DownLinkTunnel.PDR)
 		}
 
-		// Remove the indirect forwarding path, if there is one: a COMPLETED that
-		// the AMF repeats, or one that crosses a cancel, finds none.
-		if smContext.IndirectForwardingTunnel != nil {
-			indirectForwardingPDR := smContext.IndirectForwardingTunnel.FirstDPNode.GetUpLinkPDR()
-			indirectForwardingPDR.State = smf_context.RULE_REMOVE
-			indirectForwardingPDR.FAR.State = smf_context.RULE_REMOVE
-			pdrList = append(pdrList, indirectForwardingPDR)
-			farList = append(farList, indirectForwardingPDR.FAR)
-			removeIndirectForwardingAfterSuccess = true
-		}
+		// The indirect forwarding path, if there is one, stays until its timer
+		// expires (TS 23.502 4.9.1.3.3 step 11). A COMPLETED that the AMF repeats
+		// leaves the timer running.
+		startForwardingTimerAfterSuccess = smContext.IndirectForwardingTunnel != nil &&
+			smContext.IndirectForwardingTimer == nil
 
 		sendPFCPModification = true
 		smContext.SetState(smf_context.PFCPModification)
@@ -1216,7 +1212,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		case smf_context.SessionUpdateSuccess:
 			smContext.Log.Traceln("In case SessionUpdateSuccess")
 			if removeIndirectForwardingAfterSuccess {
+				smContext.StopIndirectForwardingTimer()
 				smContext.RemoveIndirectForwardingTunnel()
+			}
+			if startForwardingTimerAfterSuccess {
+				p.startIndirectForwardingTimer(smContext)
 			}
 			smContext.SetState(smf_context.Active)
 			if splitConfirmAfterPFCP {

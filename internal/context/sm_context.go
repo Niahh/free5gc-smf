@@ -145,7 +145,10 @@ type SMContext struct {
 	DLForwardingType         DLForwardingType
 	DLDirectForwardingTunnel *ngapie.UPTransportLayerInformation
 	IndirectForwardingTunnel *DataPath
-	QosFlowsToBeForwarded    []int64
+	// IndirectForwardingTimer runs from the execution of a handover to the removal
+	// of its IndirectForwardingTunnel.
+	IndirectForwardingTimer *time.Timer
+	QosFlowsToBeForwarded   []int64
 	// HandoverTargetANTunnel is the target NG-RAN's DL tunnel of a prepared
 	// handover, until its execution.
 	HandoverTargetANTunnel *ngapie.GTPTunnel
@@ -442,6 +445,9 @@ func RemoveSMContext(ref string) {
 		seidSMContextMap.Delete(pfcpSessionContext.LocalSEID)
 	}
 
+	smContext.StopIndirectForwardingTimer()
+	smContext.RemoveIndirectForwardingTunnel()
+
 	ReleaseTEID(smContext.LocalULTeid)
 	ReleaseTEID(smContext.LocalDLTeid)
 	ReleaseTEID(smContext.LocalULTeidForSplitPDUSession)
@@ -658,6 +664,13 @@ func (smContext *SMContext) StopT3592() {
 	if smContext.T3592 != nil {
 		smContext.T3592.Stop()
 		smContext.T3592 = nil
+	}
+}
+
+func (smContext *SMContext) StopIndirectForwardingTimer() {
+	if smContext.IndirectForwardingTimer != nil {
+		smContext.IndirectForwardingTimer.Stop()
+		smContext.IndirectForwardingTimer = nil
 	}
 }
 

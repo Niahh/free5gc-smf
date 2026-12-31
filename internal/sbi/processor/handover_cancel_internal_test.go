@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
@@ -189,18 +191,18 @@ func TestHandoverCanceledWithoutPreparation(t *testing.T) {
 }
 
 // A completed handover moves the downlink to the target (TS 23.502 4.9.1.3.3
-// step 9a) and removes the indirect forwarding tunnel. A COMPLETED that the AMF
-// repeats, e.g. after a timeout, finds no tunnel left to remove.
+// step 9a) and leaves the indirect forwarding tunnel to its timer, also when the
+// AMF repeats COMPLETED, e.g. after a timeout.
 func TestHandoverCompletedMovesTheDownlinkToTheTarget(t *testing.T) {
 	e, upf := newHandoverTestEnv(t)
-	pdrID, farID := prepareHandover(t, e, upf)
+	prepareHandover(t, e, upf)
 
 	requireHoState(t, e.sendHandoverCompleted(t), models.Smf_PDUSess_HoState_COMPLETED)
 	require.Contains(t, dlTunnels(t, upf.requests), hoTargetTunnel)
 	require.NotContains(t, dlTunnels(t, upf.requests), hoSourceTunnel)
 	pdrs, fars := removedIDs(t, upf.requests)
-	require.Equal(t, []uint16{pdrID}, pdrs)
-	require.Equal(t, []uint32{farID}, fars)
+	require.Empty(t, pdrs)
+	require.Empty(t, fars)
 
 	upf.requests = nil
 	requireHoState(t, e.sendHandoverCompleted(t), models.Smf_PDUSess_HoState_COMPLETED)
@@ -239,32 +241,113 @@ func TestHandoverCompletedAfterFailedPreparation(t *testing.T) {
 	require.Equal(t, hoSourceTunnel, anTunnel(e.sm))
 }
 
+func (e *modIndTestEnv) sendHandoverRequired(t *testing.T) *httptest.ResponseRecorder {
+	t.Helper()
+	required, err := ngapie.MarshalBinary(&ngapie.HandoverRequiredTransfer{})
+	require.NoError(t, err)
+	return ueQosModUpdateSMContext(t, e.p, e.sm, models.UpdateSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+			HoState:      models.Smf_PDUSess_HoState_PREPARING,
+			N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
+			N2SmInfo:     &models.RefToBinaryData{ContentId: "HoRequired"},
+		},
+		BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "HoRequired", Content: required},
+	})
+}
+
 // A handover that ends without a cancel, e.g. because the target NG-RAN resets,
 // leaves its indirect forwarding tunnel at the UPF: the next Handover Required
 // removes it, or fails and keeps it if the UPF refuses.
 func TestHandoverRequiredRemovesLeftForwardingTunnel(t *testing.T) {
 	e, upf := newHandoverTestEnv(t)
 	leftPDR, leftFAR := prepareHandover(t, e, upf)
-	required, err := ngapie.MarshalBinary(&ngapie.HandoverRequiredTransfer{})
-	require.NoError(t, err)
-	sendHandoverRequired := func() *httptest.ResponseRecorder {
-		return ueQosModUpdateSMContext(t, e.p, e.sm, models.UpdateSmContextRequestBody{
-			JsonData: &models.Smf_PDUSess_SmContextUpdateData{
-				HoState:      models.Smf_PDUSess_HoState_PREPARING,
-				N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
-				N2SmInfo:     &models.RefToBinaryData{ContentId: "HoRequired"},
-			},
-			BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "HoRequired", Content: required},
-		})
-	}
 
 	e.refuseN4()
-	require.Equal(t, http.StatusForbidden, sendHandoverRequired().Code)
+	require.Equal(t, http.StatusForbidden, e.sendHandoverRequired(t).Code)
 
 	e.p.SetActivePFCPClient(upf)
-	requireHoState(t, sendHandoverRequired(), models.Smf_PDUSess_HoState_PREPARING)
+	requireHoState(t, e.sendHandoverRequired(t), models.Smf_PDUSess_HoState_PREPARING)
 	pdrs, fars := removedIDs(t, upf.requests)
 	require.Equal(t, []uint16{leftPDR}, pdrs)
 	require.Equal(t, []uint32{leftFAR}, fars)
 	require.Nil(t, e.sm.IndirectForwardingTunnel)
+}
+
+// The indirect forwarding tunnel of an executed handover is removed when its
+// timer expires (TS 23.502 4.9.1.3.3 step 11). A repeated
+// COMPLETED does not change it.
+func TestIndirectForwardingTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, upf := newHandoverTestEnv(t)
+		pdrID, farID := prepareHandover(t, e, upf)
+		requireHoState(t, e.sendHandoverCompleted(t), models.Smf_PDUSess_HoState_COMPLETED)
+
+		time.Sleep(indirectForwardingTime - time.Second)
+		requireHoState(t, e.sendHandoverCompleted(t), models.Smf_PDUSess_HoState_COMPLETED)
+		e.sm.SMLock.Lock()
+		pdrs, _ := removedIDs(t, upf.requests)
+		e.sm.SMLock.Unlock()
+		require.Empty(t, pdrs)
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		pdrs, fars := removedIDs(t, upf.requests)
+		require.Equal(t, []uint16{pdrID}, pdrs)
+		require.Equal(t, []uint32{farID}, fars)
+		require.Nil(t, e.sm.IndirectForwardingTunnel)
+	})
+}
+
+// A handover that starts while the timer of the previous one runs removes the
+// tunnel: the timer must not remove the new one.
+func TestIndirectForwardingTimerStoppedByNextHandover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, upf := newHandoverTestEnv(t)
+		oldPDR, _ := prepareHandover(t, e, upf)
+		requireHoState(t, e.sendHandoverCompleted(t), models.Smf_PDUSess_HoState_COMPLETED)
+
+		requireHoState(t, e.sendHandoverRequired(t), models.Smf_PDUSess_HoState_PREPARING)
+		pdrs, _ := removedIDs(t, upf.requests)
+		require.Equal(t, []uint16{oldPDR}, pdrs)
+		upf.requests = nil
+		prepareHandover(t, e, upf)
+		time.Sleep(2 * indirectForwardingTime)
+		synctest.Wait()
+		require.Empty(t, upf.requests)
+		require.NotNil(t, e.sm.IndirectForwardingTunnel)
+	})
+}
+
+// A tunnel whose removal the UPF refuses at the expiry stays known to the
+// session, for the next handover to remove.
+func TestIndirectForwardingRemovalRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, upf := newHandoverTestEnv(t)
+		prepareHandover(t, e, upf)
+		requireHoState(t, e.sendHandoverCompleted(t), models.Smf_PDUSess_HoState_COMPLETED)
+
+		e.refuseN4()
+		time.Sleep(indirectForwardingTime)
+		synctest.Wait()
+		require.NotNil(t, e.sm.IndirectForwardingTunnel)
+	})
+}
+
+// The release of the PFCP session removes the tunnel at the UPF: the timer then
+// asks nothing of it.
+func TestIndirectForwardingTimerAfterRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, upf := newHandoverTestEnv(t)
+		prepareHandover(t, e, upf)
+		requireHoState(t, e.sendHandoverCompleted(t), models.Smf_PDUSess_HoState_COMPLETED)
+
+		e.sm.SMLock.Lock()
+		require.Equal(t, smf_context.SessionReleaseSuccess, e.p.releasePfcpSessions(e.sm))
+		upf.requests = nil
+		smf_context.RemoveSMContext(e.sm.Ref)
+		e.sm.SMLock.Unlock()
+		time.Sleep(2 * indirectForwardingTime)
+		synctest.Wait()
+		require.Empty(t, upf.requests)
+	})
 }
